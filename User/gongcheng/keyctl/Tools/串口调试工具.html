@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>串口调试工具 · 配置写入接收区</title>
+<style>
+/* SECTION: base */
+*, *::before, *::after { box-sizing: border-box; }
+
+:root {
+    --yellow-bg:   #fdf6b2;
+    --yellow-line: #e8d97a;
+    --green-bg:    #d8f3dc;
+    --green-line:  #9fd3a8;
+    --teal:        #17a2a6;
+    --teal-dark:   #0f7f82;
+    --ink:         #1f2933;
+    --term-bg:     #0b0f0c;
+    --term-fg:     #38ff5a;
+    --danger:      #e03131;
+}
+
+html, body { margin: 0; padding: 0; }
+
+body {
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    color: var(--ink);
+    background: #eef1f4;
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+/* SECTION: shell */
+.shell {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 12px;
+}
+
+.titlebar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 10px;
+    padding: 10px 14px;
+    background: #fff;
+    border: 1px solid #d7dde3;
+    border-radius: 8px;
+}
+
+.titlebar h1 {
+    font-size: 17px;
+    margin: 0;
+    font-weight: 700;
+}
+
+.titlebar .sub {
+    font-size: 12px;
+    color: #6b7680;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+    gap: 12px;
+    margin-top: 12px;
+}
+
+@media (max-width: 860px) {
+    .grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.panel {
+    border-radius: 8px;
+    padding: 12px;
+    border: 1px solid;
+}
+
+/* SECTION: yellow config panel */
+.panel-config {
+    background: var(--yellow-bg);
+    border-color: var(--yellow-line);
+}
+
+.panel-config h2,
+.panel-view h2 {
+    font-size: 13px;
+    margin: 0 0 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px dashed rgba(0, 0, 0, .18);
+    letter-spacing: .5px;
+}
+
+.row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 9px;
+}
+
+.row > label {
+    flex: 0 0 62px;
+    font-weight: 700;
+    font-size: 13px;
+}
+
+.row select,
+.row input[type="text"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 7px 8px;
+    font-size: 14px;
+    border: 1px solid #b9ad63;
+    border-radius: 4px;
+    background: #fff;
+    color: var(--ink);
+}
+
+.led-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 12px 0;
+}
+
+.led {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--danger);
+    box-shadow: inset 0 0 4px rgba(0, 0, 0, .45);
+    flex: 0 0 auto;
+    transition: background .15s, box-shadow .15s;
+}
+
+.led.on {
+    background: #2fbf4f;
+    box-shadow: 0 0 10px rgba(47, 191, 79, .7), inset 0 0 4px rgba(0, 0, 0, .3);
+}
+
+.led-text { font-size: 12px; color: #5d5723; }
+
+/* SECTION: buttons */
+.btn {
+    font-family: inherit;
+    font-size: 14px;
+    padding: 9px 14px;
+    min-height: 40px;
+    border-radius: 4px;
+    border: 1px solid var(--teal-dark);
+    background: var(--teal);
+    color: #fff;
+    cursor: pointer;
+}
+
+.btn:hover { background: var(--teal-dark); }
+.btn:active { transform: translateY(1px); }
+
+.btn-block { display: block; width: 100%; }
+
+.btn-ghost {
+    background: #fff;
+    color: var(--teal-dark);
+    border: 1px solid var(--teal);
+}
+
+.btn-ghost:hover { background: #e6f6f6; }
+
+.btn-warn {
+    background: #fff;
+    color: #8a5a00;
+    border: 1px solid #c99a2e;
+}
+
+.btn-warn:hover { background: #fff5df; }
+
+.btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.btn-row .btn { flex: 1 1 auto; min-width: 0; }
+
+.checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    margin-top: 12px;
+    font-size: 13px;
+}
+
+.checks label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+}
+
+.hint {
+    margin-top: 10px;
+    font-size: 12px;
+    color: #6d6836;
+    border-top: 1px dashed rgba(0, 0, 0, .18);
+    padding-top: 8px;
+}
+
+/* SECTION: green view panel */
+.panel-view {
+    background: var(--green-bg);
+    border-color: var(--green-line);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.term {
+    flex: 1 1 auto;
+    min-height: 300px;
+    max-height: 58vh;
+    overflow: auto;
+    background: var(--term-bg);
+    border: 1px solid #04331a;
+    border-radius: 4px;
+    padding: 10px 12px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--term-fg);
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+.term .sys  { color: #7ee2ff; }
+.term .cfg  { color: #ffd43b; }
+.term .tx   { color: #ff9f43; }
+.term .err  { color: #ff6b6b; }
+.term .dim  { color: #5f8f6b; }
+
+.send-box { margin-top: 10px; }
+
+.send-box textarea {
+    width: 100%;
+    min-height: 74px;
+    resize: vertical;
+    padding: 8px 10px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 14px;
+    border: 1px solid var(--green-line);
+    border-radius: 4px;
+    background: #fff;
+    color: var(--ink);
+}
+
+.counters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: #3f5a44;
+}
+
+.counters b { font-weight: 700; color: #14532d; }
+</style>
+</head>
+<body>
+
+<div class="shell">
+
+    <!-- SECTION: titlebar -->
+    <div class="titlebar">
+        <h1>串口调试助手</h1>
+        <span class="sub">仿野火多功能调试助手 v0.2.0 · 黄色配置区 → 绿色接收区</span>
+    </div>
+
+    <div class="grid">
+
+        <!-- SECTION: yellow config -->
+        <section class="panel panel-config" aria-label="串口配置区">
+            <h2>串口配置（黄色区）</h2>
+
+            <div class="row">
+                <label for="port">端口</label>
+                <select id="port"></select>
+            </div>
+
+            <div class="row">
+                <label for="baud">波特率</label>
+                <select id="baud"></select>
+            </div>
+
+            <div class="row">
+                <label for="parity">校验位</label>
+                <select id="parity"></select>
+            </div>
+
+            <div class="row">
+                <label for="databits">数据位</label>
+                <select id="databits"></select>
+            </div>
+
+            <div class="row">
+                <label for="stopbits">停止位</label>
+                <select id="stopbits"></select>
+            </div>
+
+            <div class="led-row">
+                <span class="led" id="led"></span>
+                <span class="led-text" id="ledText">未连接（红）</span>
+            </div>
+
+            <button class="btn btn-block" id="btnOpen">打开串口</button>
+
+            <div class="btn-row">
+                <button class="btn btn-warn" id="btnDump">配置写入接收区</button>
+            </div>
+
+            <div class="checks">
+                <label><input type="checkbox" id="ckSync" checked> 改配置就同步到接收区</label>
+            </div>
+
+            <p class="hint" id="supportHint"></p>
+        </section>
+
+        <!-- SECTION: green view -->
+        <section class="panel panel-view" aria-label="数据显示区">
+            <h2>接收显示（绿色区）</h2>
+
+            <div class="term" id="term" role="log" aria-live="polite"></div>
+
+            <div class="send-box">
+                <textarea id="sendText" placeholder="发送区：输入要发给单片机的字符，点“发送”"></textarea>
+                <div class="btn-row">
+                    <button class="btn btn-ghost" id="btnClear">清空接收区</button>
+                    <button class="btn btn-ghost" id="btnSave">保存日志</button>
+                    <button class="btn" id="btnSend">发送</button>
+                </div>
+                <div class="checks">
+                    <label><input type="checkbox" id="ckAutoScroll" checked> 自动滚动</label>
+                    <label><input type="checkbox" id="ckHex"> 十六进制显示</label>
+                    <label><input type="checkbox" id="ckEcho"> 本地回显</label>
+                    <label><input type="checkbox" id="ckNewline"> 发送新行</label>
+                </div>
+                <div class="counters">
+                    <span>接收 <b id="cntRx">0</b> 字节</span>
+                    <span>发送 <b id="cntTx">0</b> 字节</span>
+                    <span id="state">状态：已关闭</span>
+                </div>
+            </div>
+        </section>
+
+    </div>
+</div>
+
+<script>
+(function () {
+    'use strict';
+
+    /* SECTION: dom refs */
+    var el = {
+        port:      document.getElementById('port'),
+        baud:      document.getElementById('baud'),
+        parity:    document.getElementById('parity'),
+        databits:  document.getElementById('databits'),
+        stopbits:  document.getElementById('stopbits'),
+        led:       document.getElementById('led'),
+        ledText:   document.getElementById('ledText'),
+        btnOpen:   document.getElementById('btnOpen'),
+        btnDump:   document.getElementById('btnDump'),
+        btnClear:  document.getElementById('btnClear'),
+        btnSave:   document.getElementById('btnSave'),
+        btnSend:   document.getElementById('btnSend'),
+        term:      document.getElementById('term'),
+        sendText:  document.getElementById('sendText'),
+        ckSync:    document.getElementById('ckSync'),
+        ckAuto:    document.getElementById('ckAutoScroll'),
+        ckHex:     document.getElementById('ckHex'),
+        ckEcho:    document.getElementById('ckEcho'),
+        ckNewline: document.getElementById('ckNewline'),
+        cntRx:     document.getElementById('cntRx'),
+        cntTx:     document.getElementById('cntTx'),
+        state:     document.getElementById('state'),
+        hint:      document.getElementById('supportHint')
+    };
+
+    /* SECTION: options */
+    var BAUDS = ['1200', '2400', '4800', '9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600'];
+    var PARITIES = ['None', 'Even', 'Odd', 'Mark', 'Space'];
+    var DATABITS = ['7', '8', '9'];
+    var STOPBITS = ['1', '1.5', '2'];
+
+    function fill(select, list, pick) {
+        for (var i = 0; i < list.length; i++) {
+            var o = document.createElement('option');
+            o.value = list[i];
+            o.textContent = list[i];
+            if (list[i] === pick) { o.selected = true; }
+            select.appendChild(o);
+        }
+    }
+
+    fill(el.baud, BAUDS, '115200');
+    fill(el.parity, PARITIES, 'None');
+    fill(el.databits, DATABITS, '8');
+    fill(el.stopbits, STOPBITS, '1');
+
+    /* 端口下拉：浏览器拿不到系统串口名，Web Serial 由用户现场授权选择 */
+    var portOptManual = document.createElement('option');
+    portOptManual.value = '';
+    portOptManual.textContent = 'COM（点击“打开串口”后选择）';
+    el.port.appendChild(portOptManual);
+
+    /* SECTION: state */
+    var rxCount = 0;
+    var txCount = 0;
+    var opened  = false;
+    var port    = null;
+    var reader  = null;
+    var writer  = null;
+    var keepReading = false;
+
+    /* SECTION: terminal write */
+    function stamp() {
+        var d = new Date();
+        function p2(n) { return (n < 10 ? '0' : '') + n; }
+        return p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) + '.' +
+               ('00' + d.getMilliseconds()).slice(-3);
+    }
+
+    function writeLine(text, cls) {
+        var line = document.createElement('div');
+        if (cls) { line.className = cls; }
+
+        var t = document.createElement('span');
+        t.className = 'dim';
+        t.textContent = '[' + stamp() + '] ';
+        line.appendChild(t);
+
+        var body = document.createElement('span');
+        body.textContent = text;
+        line.appendChild(body);
+
+        el.term.appendChild(line);
+        if (el.ckAuto.checked) { el.term.scrollTop = el.term.scrollHeight; }
+    }
+
+    /* 把黄色区当前配置读成一行文字 */
+    function configText() {
+        var portName = opened ? (portLabel || el.port.value || '已授权端口') : (el.port.value || '未选择');
+        return '端口 ' + portName +
+               '  波特率 ' + el.baud.value +
+               '  校验位 ' + el.parity.value +
+               '  数据位 ' + el.databits.value +
+               '  停止位 ' + el.stopbits.value;
+    }
+
+    function dumpConfig(tag) {
+        writeLine('{' + tag + '} ' + configText(), 'cfg');
+    }
+
+    /* SECTION: counters & led */
+    function refreshCounters() {
+        el.cntRx.textContent = String(rxCount);
+        el.cntTx.textContent = String(txCount);
+    }
+
+    function setLed(open) {
+        if (open) {
+            el.led.classList.add('on');
+            el.ledText.textContent = '已连接（绿）';
+            el.btnOpen.textContent = '关闭串口';
+            el.state.textContent = '状态：已打开';
+        } else {
+            el.led.classList.remove('on');
+            el.ledText.textContent = '未连接（红）';
+            el.btnOpen.textContent = '打开串口';
+            el.state.textContent = '状态：已关闭';
+        }
+    }
+
+    /* SECTION: hex helpers */
+    function toHex(bytes) {
+        var out = [];
+        for (var i = 0; i < bytes.length; i++) {
+            out.push(('0' + bytes[i].toString(16).toUpperCase()).slice(-2));
+        }
+        return out.join(' ');
+    }
+
+    function fromHex(text) {
+        var parts = text.trim().split(/[\s,]+/);
+        var out = [];
+        for (var i = 0; i < parts.length; i++) {
+            if (!parts[i]) { continue; }
+            var v = parseInt(parts[i], 16);
+            if (isNaN(v)) { return null; }
+            out.push(v & 0xFF);
+        }
+        return out;
+    }
+
+    /* SECTION: receive display */
+    function showReceived(bytes) {
+        rxCount += bytes.length;
+        refreshCounters();
+        if (el.ckHex.checked) {
+            writeLine(toHex(bytes), 'sys');
+        } else {
+            var line = document.createElement('div');
+            var t = document.createElement('span');
+            t.className = 'dim';
+            t.textContent = '[' + stamp() + '] ';
+            line.appendChild(t);
+            var body = document.createElement('span');
+            body.className = 'sys';
+            body.textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+            line.appendChild(body);
+            el.term.appendChild(line);
+            if (el.ckAuto.checked) { el.term.scrollTop = el.term.scrollHeight; }
+        }
+    }
+
+    /* SECTION: web serial */
+    var supportsSerial = !!(navigator.serial);
+    var portLabel = '';
+
+    if (supportsSerial) {
+        el.hint.textContent = '当前浏览器支持 Web Serial，可直接连接真实串口收发。若只需演示配置写入，点“配置写入接收区”即可。';
+    } else {
+        el.hint.textContent = '当前浏览器不支持 Web Serial（需用 Chrome / Edge）。此时“打开串口”只做配置写入与模拟收发，不会连接真实板子。';
+    }
+
+    function resetPortSelect(name) {
+        el.port.value = '';
+        portOptManual.textContent = name
+            ? name + '（已授权）'
+            : 'COM（点击“打开串口”后选择）';
+    }
+
+    async function openReal() {
+        var opts = {
+            baudRate: parseInt(el.baud.value, 10),
+            dataBits: parseInt(el.databits.value, 10),
+            stopBits: parseFloat(el.stopbits.value),
+            parity:   el.parity.value.toLowerCase()
+        };
+
+        try {
+            port = await navigator.serial.requestPort();
+        } catch (e) {
+            writeLine('未选择端口，已取消打开：' + (e && e.message ? e.message : '用户取消'), 'err');
+            return false;
+        }
+
+        try {
+            await port.open(opts);
+        } catch (e) {
+            writeLine('端口打开失败（可能被 mcuisp 或其他程序占用）：' +
+                      (e && e.message ? e.message : '未知错误'), 'err');
+            return false;
+        }
+
+        var info = port.getInfo && port.getInfo();
+        if (info && info.usbVendorId) {
+            portLabel = 'USB VID ' + info.usbVendorId.toString(16) +
+                        ' PID ' + (info.usbProductId || 0).toString(16);
+        } else {
+            portLabel = '已授权端口';
+        }
+        resetPortSelect(portLabel);
+
+        keepReading = true;
+        readLoop();
+        return true;
+    }
+
+    async function readLoop() {
+        var decoder = new TextDecoder('utf-8');
+        var rs;
+
+        try {
+            rs = port.readable.getReader();
+        } catch (e) {
+            writeLine('接收通道不可用：' + (e && e.message ? e.message : '未知错误'), 'err');
+            return;
+        }
+        reader = rs;
+
+        function step(res) {
+            if (res.done || !keepReading) {
+                try { rs.releaseLock(); } catch (e) {}
+                return;
+            }
+            var bytes = res.value;
+            if (bytes && bytes.length) {
+                /* 边收边解码，stream:true 让跨包的中文不被拆坏 */
+                var text = decoder.decode(bytes, { stream: true });
+                if (text.length) {
+                    showReceived(new TextEncoder().encode(text));
+                }
+            }
+            rs.read().then(step).catch(function () {
+                try { rs.releaseLock(); } catch (e) {}
+            });
+        }
+
+        rs.read().then(step).catch(function (e) {
+            writeLine('读取失败：' + (e && e.message ? e.message : '未知错误'), 'err');
+            try { rs.releaseLock(); } catch (err) {}
+        });
+    }
+
+    async function closeReal() {
+        keepReading = false;
+        try { if (reader) { await reader.cancel(); } } catch (e) {}
+        try { if (writer) { await writer.close(); await writer.releaseLock(); } } catch (e) {}
+        writer = null;
+        reader = null;
+        try { if (port) { await port.close(); } } catch (e) {}
+        port = null;
+    }
+
+    async function sendReal(bytes) {
+        if (!port || !port.writable) { throw new Error('端口不可写'); }
+        if (!writer) { writer = port.writable.getWriter(); }
+        await writer.write(bytes);
+    }
+
+    /* SECTION: actions */
+    el.btnDump.addEventListener('click', function () {
+        dumpConfig('黄色区 → 绿色区');
+    });
+
+    [el.port, el.baud, el.parity, el.databits, el.stopbits].forEach(function (sel) {
+        sel.addEventListener('change', function () {
+            if (opened && el.ckSync.checked) {
+                dumpConfig('配置已变更');
+            } else if (el.ckSync.checked) {
+                dumpConfig('配置选择');
+            }
+        });
+    });
+
+    el.btnOpen.addEventListener('click', function () {
+        if (opened) {
+            if (port) { closeReal(); }
+            opened = false;
+            setLed(false);
+            writeLine('串口已关闭。', 'err');
+            return;
+        }
+
+        if (supportsSerial) {
+            opened = true;
+            setLed(true);
+            dumpConfig('打开串口');
+            writeLine('正在请求端口授权…', 'sys');
+            openReal().then(function (ok) {
+                if (!ok) {
+                    opened = false;
+                    setLed(false);
+                    return;
+                }
+                writeLine('串口打开成功：' + configText(), 'sys');
+            }).catch(function (e) {
+                opened = false;
+                setLed(false);
+                writeLine('打开异常：' + (e && e.message ? e.message : '未知错误'), 'err');
+            });
+            return;
+        }
+
+        /* 无 Web Serial：把黄色区内容写进绿色区，并进入模拟模式 */
+        opened = true;
+        setLed(true);
+        dumpConfig('打开串口');
+        writeLine('本浏览器无 Web Serial，已进入模拟模式：发送区的内容会回显示到接收区。', 'err');
+    });
+
+    el.btnSend.addEventListener('click', function () {
+        var text = el.sendText.value;
+        if (el.ckNewline.checked) { text += '\r\n'; }
+        if (!text.length) {
+            writeLine('发送区为空，没有内容可发。', 'err');
+            return;
+        }
+
+        var bytes;
+        if (el.ckHex.checked) {
+            var arr = fromHex(text);
+            if (!arr || !arr.length) {
+                writeLine('十六进制格式不对，请用空格分隔，例如 41 B2 FF', 'err');
+                return;
+            }
+            bytes = new Uint8Array(arr);
+        } else {
+            bytes = new TextEncoder().encode(text);
+        }
+
+        txCount += bytes.length;
+        refreshCounters();
+        writeLine('发送 ' + bytes.length + ' 字节 → ' +
+                  (el.ckHex.checked ? toHex(bytes) : text.replace(/\r?\n/g, '\\r\\n')), 'tx');
+
+        if (opened && port) {
+            sendReal(bytes).catch(function (e) {
+                writeLine('发送失败：' + (e && e.message ? e.message : '未知错误'), 'err');
+            });
+        } else if (opened && el.ckEcho.checked) {
+            showReceived(bytes);
+        } else if (!opened) {
+            writeLine('串口未打开，内容只记录在本地，没有发出。', 'err');
+        }
+    });
+
+    el.btnClear.addEventListener('click', function () {
+        el.term.textContent = '';
+        rxCount = 0;
+        txCount = 0;
+        refreshCounters();
+        writeLine('接收区已清空。', 'dim');
+    });
+
+    el.btnSave.addEventListener('click', function () {
+        var lines = el.term.querySelectorAll('div');
+        var out = [];
+        for (var i = 0; i < lines.length; i++) { out.push(lines[i].textContent); }
+        var blob = new Blob([out.join('\r\n')], { type: 'text/plain;charset=utf-8' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = '串口日志_' + stamp().replace(/[.:]/g, '-') + '.txt';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+        writeLine('已保存 ' + lines.length + ' 行日志。', 'dim');
+    });
+
+    /* SECTION: boot */
+    setLed(false);
+    refreshCounters();
+    writeLine('工具已启动。左侧黄色区是串口配置，右侧绿色区是显示区。', 'dim');
+    writeLine('点“打开串口”或“配置写入接收区”，即可把黄色区的端口/波特率/校验位/数据位/停止位写到绿色区。', 'dim');
+    dumpConfig('上电默认配置');
+})();
+</script>
+</body>
+</html>
