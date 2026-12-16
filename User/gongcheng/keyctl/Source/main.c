@@ -17,6 +17,14 @@
  *        -> USART1 发送出去的所有内容，就是电脑端接收区看到的内容。
  *   工具发送区 + 回显
  *        -> USART1 RXNE 中断收字节，主循环处理，非命令字符原样回发。
+ *   接收类型：字符型（已从原来的字符串型改过来）
+ *        -> 一串字符连发过来时，只取最后进来的那一个字符回显并执行，
+ *           前面的字节直接丢弃。发 "abc" 接收区只出现 "c"。
+ *   字符命令 '1' / '0'（把 LED 和蜂鸣器接到字符型接收上）
+ *        -> 最后一个字符是 '1'：LED 开，进入自动换色循环（从红灯开始）；
+ *           最后一个字符是 '0'：蜂鸣器开，长响。
+ *           例：发 "led1"  -> 取 '1'，灯开；发 "stop0" -> 取 '0'，蜂鸣器响。
+ *           要关：按板上 K1 熄灯、按 K2 静音（蜂鸣器也可由 K2 切间断鸣叫）。
  *   工具"清空接收区"按钮
  *        -> 串口收到字符 x：发送 ANSI 清屏序列 ESC[2J ESC[H。
  *   工具"十六进制显示"勾选框
@@ -31,10 +39,14 @@
  * 【保留的原有功能】
  *   K1（PA0，轮询）：按一下 LED 每 500ms 自动换色
  *      红 -> 绿 -> 蓝 -> 黄 -> 品红 -> 青 -> 红 ...；再按停止并熄灭。
+ *      这里的 500ms 计时与换色动作全部在 SysTick 中断里完成（见 SysTick_Handler），
+ *      主循环不再为 LED 做任何延时或时间判断。
  *   K2（PC13，外部中断 EXTI13 上升沿）：按一下蜂鸣器间断鸣叫
  *      （响 300ms / 停 300ms）；再按静音。
  *
  * 【中断程序要点】
+ *   0. SysTick 每 1ms 中断一次：递增 g_ticks 作为全局时基，并在此中断内
+ *      累加 500ms 软定时直接切换 LED 颜色 —— LED 的变化由 SysTick 驱动。
  *   1. USART1 RXNE 中断只做一件事：把字节压进环形缓冲并递增计数，
  *      立刻退出，不做发送、不做打印，避免中断占用过久影响 SysTick 与按键。
  *   2. 发送与命令解析全部放在主循环，中断与主循环通过环形缓冲交接。
@@ -51,14 +63,12 @@
 #include "bsp_key.h"
 #include "delay.h"
 
-/* ==================== 系统时基：SysTick 1ms ==================== */
+/* ==================== 系统时基：SysTick 1ms ====================
+ * g_ticks 在此定义，SysTick_Handler 放在颜色表与状态变量之后定义，
+ * 因为该中断需要直接用 500ms 软定时驱动 LED 换色。
+ */
 
 __IO uint32_t g_ticks;
-
-void SysTick_Handler(void)
-{
-    g_ticks++;
-}
 
 /* ==================== 参数 ==================== */
 
@@ -70,6 +80,9 @@ void SysTick_Handler(void)
 #define KEY2_DEBOUNCE_MS    200U        /* K2 中断内消抖最小间隔 */
 #define UART_BAUD           115200U
 #define RX_FIFO_SIZE        256U        /* 环形缓冲，须为 2 的幂 */
+/* 字符型接收：最后一个字节落地后静默这么久，才算"这一串发完"。
+ * 115200 下一个字节约 87µs，15ms 足够覆盖连发间隔，人手敲也不会误判。 */
+#define RX_IDLE_MS          15U
 
 /* ==================== 黄色配置区的等价物 ==================== */
 
@@ -117,9 +130,10 @@ typedef enum
     BUZZ_MODE_HOLD                      /* 长响（上电默认）*/
 } BuzzMode;
 
-static uint8_t   g_led_run   = 1;
-static uint8_t   g_color_idx = 0;
-static uint32_t  g_color_tick;
+static volatile uint8_t   g_led_run   = 1;
+static volatile uint8_t   g_color_idx = 0;
+static volatile uint8_t   g_color_event = 0;  /* 中断换色后，由主循环打印 */
+static uint32_t           g_led_ms;           /* 当前颜色已累计毫秒（仅中断递增）*/
 
 static volatile BuzzMode g_buzz_mode      = BUZZ_MODE_HOLD;
 static volatile uint8_t  g_buzz_event     = 0;
@@ -131,11 +145,50 @@ static uint8_t   g_echo_mode = 1;       /* 本地回显     */
 static uint32_t  g_rx_count  = 0;       /* 接收计数     */
 static uint32_t  g_tx_count  = 0;       /* 发送计数     */
 
+/* ==================== SysTick 中断服务函数：驱动时基 + LED 换色 ==================== */
+
+/**
+ * @brief  SysTick 每 1ms 进入一次
+ *
+ *   1) g_ticks++  —— 全局毫秒时基，供按键消抖 / 蜂鸣器节奏 / 串口计数使用
+ *   2) LED 自动换色 —— 500ms 到点就在本中断内直接写 GPIO 换下一种颜色，
+ *      所以灯的变化完全由 SysTick 驱动，主循环不参与定时。
+ *
+ * 中断内只做：一次比较、一次自增、一次 GPIO 掩码写（几行 C，微秒级），
+ * 串口打印仍留给主循环，避免中断长时间占用。
+ */
+void SysTick_Handler(void)
+{
+    g_ticks++;
+
+    if (g_led_run)
+    {
+        g_led_ms++;
+        if (g_led_ms >= COLOR_STEP_MS)
+        {
+            g_led_ms = 0;
+
+            g_color_idx++;
+            if (g_color_idx >= LED_COLOR_NUM)
+            {
+                g_color_idx = 0;      /* 六色循环：青之后回到红 */
+            }
+            LED_Set(s_color[g_color_idx]);
+            g_color_event = 1;        /* 通知主循环打印当前颜色 */
+        }
+    }
+    /* 停止状态无需在此反复写灯：K1 处理里 Apply_Led() 已经熄灭一次 */
+}
+
 /* ==================== 环形接收缓冲（中断写入，主循环读取） ==================== */
 
 static volatile uint8_t  s_rx_fifo[RX_FIFO_SIZE];
 static volatile uint16_t s_rx_head = 0; /* 中断写 */
 static volatile uint16_t s_rx_tail = 0; /* 主循环读 */
+
+/* 串结束判定的依据：中断每收到一个字节，就把当前 1ms 时基记下来。
+ * 主循环看到"距最后一个字节已经静默若干毫秒"，才认为这一串发完了。 */
+static volatile uint32_t g_rx_last_tick;
 
 /**
  * @brief  取一个收到的字节
@@ -150,6 +203,51 @@ static int Rx_Get(void)
         ch = (int)s_rx_fifo[s_rx_tail];
         s_rx_tail = (uint16_t)((s_rx_tail + 1U) & (RX_FIFO_SIZE - 1U));
     }
+    return ch;
+}
+
+/**
+ * @brief  字符型接收：一串字符只认最后一个
+ *
+ *   中断是按字节入队的，发 "abc" 会有 3 个字节排队。本函数把已到达的字节
+ *   全部取走，但只保留最后进来的那一个，前面的直接丢弃 —— 这就是把
+ *   "字符串型"改成"字符型"：接收区只回显最后一个字符，命令也只执行最后一个。
+ *
+ *   【为什么必须等静默】主循环一圈只要几微秒，而一个字节要 87µs 才发完。
+ *   若不等，'a' 刚落地就被取走回显，'b'、'c' 到齐后又各自单独取走，
+ *   整串照样全显示出来（这正是上一版没生效的原因）。
+ *   所以这里先确认"距最后一个字节已静默 RX_IDLE_MS 毫秒"，即判定这一串发完，
+ *   再一次性取走、只回最后一个。
+ *
+ *   勾选"发送新行"时附带的 \r \n 属于换行不算内容，会被跳过，
+ *   所以发 "abc" + 回车，最后回显的仍然是 'c'。
+ *
+ * @retval -1 没有内容字符（或这一串还没发完）；0~255 最后一个字符
+ */
+static int Rx_GetLast(void)
+{
+    int ch = -1;
+    int t;
+    uint32_t stamp;
+
+    /* 判静默 + 取空缓冲 必须一口气做完：否则刚判完又有字节进来，
+     * 那个字节会被下一轮当成"单独一串"回显，整串就又被拆开显示了。
+     * 这段只读几个变量，微秒级，短暂关中断不影响其它中断节奏。 */
+    __disable_irq();
+    stamp = g_rx_last_tick;
+    if ((g_ticks - stamp) >= RX_IDLE_MS && s_rx_tail != s_rx_head)
+    {
+        while ((t = Rx_Get()) >= 0)
+        {
+            if (t == '\r' || t == '\n')
+            {
+                continue;                       /* 换行不算内容字符 */
+            }
+            ch = t;                             /* 不断覆盖，留下的是最后一个 */
+        }
+    }
+    __enable_irq();
+
     return ch;
 }
 
@@ -214,6 +312,7 @@ void USART1_IRQHandler(void)
         USART_ClearITPendingBit(USART1, USART_IT_RXNE);
         ch = (uint8_t)USART_ReceiveData(USART1);
         g_rx_count++;
+        g_rx_last_tick = g_ticks;   /* 刷新"最后一个字节到达"时刻 */
 
         /* 缓冲满则丢最新一个字节，保证不会写越界 */
         uint16_t next = (uint16_t)((s_rx_head + 1U) & (RX_FIFO_SIZE - 1U));
@@ -292,6 +391,9 @@ static void Report_Status(void)
            buzz);
 }
 
+/* Apply_Led 定义在文件后部（紧贴硬件输出区），命令处理要先用它，故先行声明 */
+static void Apply_Led(void);
+
 /**
  * @brief  处理一个收到的字节：命令优先，非命令按回显/HEX 模式处理
  */
@@ -299,6 +401,23 @@ static void Handle_RxByte(uint8_t ch)
 {
     switch (ch)
     {
+        case '1':                           /* LED 开：启动自动换色循环 */
+            if (!g_led_run)
+            {
+                g_led_run   = 1;
+                g_color_idx = 0;            /* 从红灯起 */
+                g_led_ms    = 0;            /* 重新计 500ms */
+            }
+            Apply_Led();
+            printf("[CMD] LED ON  -> color cycle start from RED\r\n");
+            break;
+
+        case '0':                           /* 蜂鸣器开：长响 */
+            g_buzz_mode = BUZZ_MODE_HOLD;
+            BUZZ_ON();
+            printf("[CMD] Buzzer ON -> hold\r\n");
+            break;
+
         case 'c': case 'C':                 /* 配置写入接收区 */
             Report_Config();
             break;
@@ -514,7 +633,7 @@ int main(void)
     /* Buzzer_Init() 内部会把 PA8 拉低静音，所以初始化后要显式置一次初值 */
     g_led_run    = 1;
     g_color_idx  = 0;
-    g_color_tick = g_ticks;
+    g_led_ms     = 0;
     g_buzz_mode  = BUZZ_MODE_HOLD;
     Apply_Led();
     Report_Status();
@@ -527,8 +646,8 @@ int main(void)
             g_led_run = (uint8_t)!g_led_run;
             if (g_led_run)
             {
-                g_color_idx  = 0;
-                g_color_tick = g_ticks;
+                g_color_idx = 0;
+                g_led_ms    = 0;      /* 重新开始计 500ms，先亮红色 */
             }
             Apply_Led();
             printf("[K1] LED %s\r\n", g_led_run ? "cycle start" : "stop & off");
@@ -542,27 +661,23 @@ int main(void)
                    (g_buzz_mode == BUZZ_MODE_BLINK) ? "intermittent" : "mute");
         }
 
-        /* 把中断收到的字节逐个交给命令处理 */
-        for (;;)
+        /* 字符型接收：一次突发只取最后一个字符交给命令处理 */
         {
-            int ch = Rx_Get();
-            if (ch < 0) { break; }
-            Handle_RxByte((uint8_t)ch);
+            int ch = Rx_GetLast();
+            if (ch >= 0)
+            {
+                Handle_RxByte((uint8_t)ch);
+            }
         }
 
         /* 蜂鸣器间断节奏 */
         Service_Buzzer();
 
-        /* LED 每 500ms 换一色 */
-        if (g_led_run && (g_ticks - g_color_tick) >= COLOR_STEP_MS)
+        /* LED 换色已在 SysTick 中断内完成，这里只负责把变化打印到串口 */
+        if (g_color_event)
         {
-            g_color_tick = g_ticks;
-            g_color_idx++;
-            if (g_color_idx >= LED_COLOR_NUM)
-            {
-                g_color_idx = 0;
-            }
-            Apply_Led();
+            g_color_event = 0;
+            printf("[SysTick] LED -> %s\r\n", s_color_name[g_color_idx]);
         }
     }
 }
