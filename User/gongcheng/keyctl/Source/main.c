@@ -25,6 +25,9 @@
  *           最后一个字符是 '0'：蜂鸣器开，长响。
  *           例：发 "led1"  -> 取 '1'，灯开；发 "stop0" -> 取 '0'，蜂鸣器响。
  *           要关：按板上 K1 熄灯、按 K2 静音（蜂鸣器也可由 K2 切间断鸣叫）。
+ *   DHT11 温湿度（接 E6 / PE6）
+ *        -> 每 2s 自动读一次，把当前温湿度打印到调试助手的黑色接收区；
+ *           串口发字符 t 可立刻读一次。
  *   工具"清空接收区"按钮
  *        -> 串口收到字符 x：发送 ANSI 清屏序列 ESC[2J ESC[H。
  *   工具"十六进制显示"勾选框
@@ -391,6 +394,208 @@ static void Report_Status(void)
            buzz);
 }
 
+/* ==================== DHT11 温湿度（接 E6 / PE6 单总线） ==================== */
+/*
+ * 接线：模块 VCC -> 3V3，GND -> GND，DATA -> E6（= PE6）
+ *
+ * 时序全部取自《DHT11温湿度传感器说明书_奥松电子》表7 的典型值：
+ *   Tbe  起始拉低      20ms  (18~30)
+ *   Tgo  主机释放总线  13µs  (10~35)
+ *   Trel 应答低电平    83µs  (78~88)
+ *   Treh 应答高电平    87µs  (80~92)
+ *   TLOW 数据位低电平  54µs  (50~58)
+ *   TH0  数据位"0"高   24µs  (23~27)
+ *   TH1  数据位"1"高   71µs  (68~74)
+ * 表2：采样周期最小 2s；5.1 节：上电后先等 2s 再读，通信间隔不得小于 2s。
+ * 表6：40bit 高位先发 = 湿度整数 + 湿度小数 + 温度整数 + 温度符号/小数 + 校验，
+ *       校验 = 前 4 字节之和；温度符号位在**温度低字节**的 Bit7（1 为负温）。
+ */
+
+#define DHT_PIN           GPIO_Pin_6
+#define DHT_GPIO_PORT     GPIOE
+#define DHT_GPIO_CLK      RCC_APB2Periph_GPIOE
+#define DHT_SAMPLE_MS     2000U         /* 表2 最小采样周期 */
+#define DHT_POWERUP_MS    2000U         /* 5.1 节 上电等待 */
+#define DHT_TIMEOUT_US    120U          /* 单段电平等待上限，超时判通信失败 */
+#define DHT_GO_US         13U           /* 表7 Tgo 主机释放单总线时间典型值 */
+#define DHT_BIT_TH_US     40U           /* "0"(24µs) 与 "1"(71µs) 的判决分界 */
+
+static uint32_t g_dht_next_tick;        /* 下一次允许读取的时刻 */
+static uint32_t g_dht_fail;             /* 累计读取失败次数 */
+static uint8_t  g_humi_int, g_humi_dec;
+static uint8_t  g_temp_int, g_temp_dec, g_temp_neg;
+
+/**
+ * @brief  用内核 DWT 周期计数器做微秒级延时
+ *
+ *   DHT11 的最小时间单位是µs，本工程的 delay.h 只有毫秒级 SysTick 延时；
+ *   工程又没有参与编译 stm32f10x_tim.c，所以借用 Cortex-M3 自带的 DWT：
+ *   72MHz 下每计一个数就是约 13.9ns，精度足够，且不占用任何定时器与引脚。
+ */
+static void DWT_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;  /* 使能跟踪单元 */
+    DWT->CYCCNT = 0;                                  /* 计数清零 */
+    DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;             /* 开始计数 */
+}
+
+static void delay_us(uint32_t us)
+{
+    uint32_t start  = DWT->CYCCNT;
+    uint32_t cycles = us * (SystemCoreClock / 1000000U);
+
+    while ((DWT->CYCCNT - start) < cycles) {}
+}
+
+/* 说明书 5.4：主机驱动总线时用开漏（配外部上拉），要读传感器时切输入 */
+static void DHT_PinOut(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct;
+
+    GPIO_InitStruct.GPIO_Pin   = DHT_PIN;
+    GPIO_InitStruct.GPIO_Mode  = GPIO_Mode_Out_OD;
+    GPIO_InitStruct.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(DHT_GPIO_PORT, &GPIO_InitStruct);
+    GPIO_SetBits(DHT_GPIO_PORT, DHT_PIN);     /* 输出高 = 释放总线，保持空闲 */
+}
+
+static void DHT_PinIn(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct;
+
+    GPIO_InitStruct.GPIO_Pin  = DHT_PIN;
+    GPIO_InitStruct.GPIO_Mode = GPIO_Mode_IPU;      /* 输入上拉，读线上电平 */
+    GPIO_InitStruct.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(DHT_GPIO_PORT, &GPIO_InitStruct);
+}
+
+static uint8_t DHT_PinLevel(void)
+{
+    return GPIO_ReadInputDataBit(DHT_GPIO_PORT, DHT_PIN) ? 1U : 0U;
+}
+
+/**
+ * @brief  等待单总线变成指定电平
+ * @retval 1 等到了；0 超时（传感器没接 / 没应答）
+ */
+static uint8_t DHT_WaitLevel(uint8_t expect)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t limit = (uint32_t)DHT_TIMEOUT_US * (SystemCoreClock / 1000000U);
+
+    while (DHT_PinLevel() != expect)
+    {
+        if ((DWT->CYCCNT - start) >= limit)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void DHT_Init(void)
+{
+    DWT_Init();
+    RCC_APB2PeriphClockCmd(DHT_GPIO_CLK, ENABLE);
+    DHT_PinOut();
+    g_dht_next_tick = g_ticks + DHT_POWERUP_MS;     /* 上电先等 2s */
+}
+
+/**
+ * @brief  读一次 DHT11
+ *
+ *   时序段里（应答 + 40bit，共约 4.5ms）必须关中断：否则 SysTick 每 1ms 进来
+ *   一次，一打断就把 54µs 的低电平拉成几百µs，位宽判断全乱。
+ *   前面那 20ms 的起始拉低不敏感，仍用带中断的 Delay_ms，少占用时基。
+ *
+ * @retval 1 数据有效，结果在 g_humi_* / g_temp_*；0 无应答或校验不符
+ */
+static uint8_t DHT11_Read(void)
+{
+    uint8_t  data[5];
+    uint8_t  i, j;
+    uint8_t  ok = 0;
+
+    for (i = 0; i < 5; i++)
+    {
+        data[i] = 0;
+    }
+
+    /* 1. 起始信号：拉低 20ms（表7 18~30ms） */
+    DHT_PinOut();
+    GPIO_ResetBits(DHT_GPIO_PORT, DHT_PIN);
+    Delay_ms(20);
+    GPIO_SetBits(DHT_GPIO_PORT, DHT_PIN);           /* 释放总线 */
+    DHT_PinIn();
+    delay_us(DHT_GO_US);        /* 表7 Tgo 典型 13µs；这里不能等 1ms，
+                                 * 否则传感器 83µs 的应答低电平已经过去 */
+
+    __disable_irq();
+
+    /* 2. 应答：低 83µs -> 高 87µs */
+    if (!DHT_WaitLevel(0)) { goto done; }
+    if (!DHT_WaitLevel(1)) { goto done; }
+
+    /* 3. 40bit，高位先发。每位：先等到低电平(54µs)出现并结束，
+     *    再量随后那段高电平有多宽 —— 24µs 是 0，71µs 是 1。 */
+    for (i = 0; i < 5; i++)
+    {
+        for (j = 0; j < 8; j++)
+        {
+            uint32_t start, high_us;
+
+            if (!DHT_WaitLevel(0)) { goto done; }   /* 等本位低电平开始 */
+            if (!DHT_WaitLevel(1)) { goto done; }   /* 等本位低电平结束 */
+
+            start = DWT->CYCCNT;
+            if (!DHT_WaitLevel(0)) { goto done; }   /* 等本位高电平结束 */
+            high_us = (DWT->CYCCNT - start) / (SystemCoreClock / 1000000U);
+
+            data[i] = (uint8_t)(data[i] << 1);
+            if (high_us > DHT_BIT_TH_US)
+            {
+                data[i] |= 1U;
+            }
+        }
+    }
+
+    /* 4. 校验：湿度高 + 湿度低 + 温度高 + 温度低 == 校验字节 */
+    if ((uint8_t)(data[0] + data[1] + data[2] + data[3]) == data[4])
+    {
+        g_humi_int  = data[0];
+        g_humi_dec  = data[1];
+        g_temp_int  = data[2];
+        g_temp_neg  = (uint8_t)((data[3] & 0x80U) ? 1U : 0U);  /* Bit7 = 符号位 */
+        g_temp_dec  = (uint8_t)(data[3] & 0x7FU);
+        ok = 1;
+    }
+
+done:
+    __enable_irq();
+    DHT_PinOut();                                   /* 交还总线，保持空闲高电平 */
+    return ok;
+}
+
+/**
+ * @brief  读一次并把温湿度打到调试助手接收区（面板上就是黑色接收区）
+ */
+static void DHT11_Show(void)
+{
+    if (DHT11_Read())
+    {
+        printf("[DHT11] Temp = %s%u.%02d C    Humi = %u.%u %%RH\r\n",
+               g_temp_neg ? "-" : "",
+               (unsigned)g_temp_int, (unsigned)g_temp_dec,
+               (unsigned)g_humi_int, (unsigned)g_humi_dec);
+    }
+    else
+    {
+        g_dht_fail++;
+        printf("[DHT11] read FAIL  fail=%lu  (check: DATA->E6/PE6, VCC->3V3, GND)\r\n",
+               (unsigned long)g_dht_fail);
+    }
+}
+
 /* Apply_Led 定义在文件后部（紧贴硬件输出区），命令处理要先用它，故先行声明 */
 static void Apply_Led(void);
 
@@ -416,6 +621,11 @@ static void Handle_RxByte(uint8_t ch)
             g_buzz_mode = BUZZ_MODE_HOLD;
             BUZZ_ON();
             printf("[CMD] Buzzer ON -> hold\r\n");
+            break;
+
+        case 't': case 'T':                 /* 立刻读一次温湿度 */
+            DHT11_Show();
+            g_dht_next_tick = g_ticks + DHT_SAMPLE_MS;
             break;
 
         case 'c': case 'C':                 /* 配置写入接收区 */
@@ -622,11 +832,15 @@ int main(void)
     /* K2 外部中断放在各驱动初始化之后，避免初始化抖动误触发 */
     Key2_EXTI_Init();
 
+    /* DHT11 接 E6(PE6)：使能 DWT 微秒延时 + 配总线引脚，内部已安排上电等 2s */
+    DHT_Init();
+
     /* ---- 上电：把配置区打印到接收区，相当于工具打开后绿色区的第一屏 ---- */
     printf("\r\n");
     printf("### Wildfire MCU Serial Assistant (firmware side) ###\r\n");
-    printf("cmd: c=config  o=open  x=clear  h=hex  e=echo  k=status\r\n");
+    printf("cmd: c=config  o=open  x=clear  h=hex  e=echo  k=status  t=temp+humi\r\n");
     printf("KEY1 = LED cycle on/off, KEY2 = buzzer intermittent\r\n");
+    printf("DHT11 on E6(PE6): auto print every 2s\r\n");
     Report_Config();
 
     /* ---- 上电默认：LED 红色起循环 + 蜂鸣器长响 ---- */
@@ -672,6 +886,15 @@ int main(void)
 
         /* 蜂鸣器间断节奏 */
         Service_Buzzer();
+
+        /* DHT11：按表2 最小采样周期 2s 读一次温湿度，打到接收区显示。
+         * 放在主循环里而不是中断里，因为读一次要关中断约 4.5ms，
+         * 放中断会破坏 SysTick 时基与按键消抖。 */
+        if ((g_ticks - g_dht_next_tick) < 0x80000000U)
+        {
+            g_dht_next_tick = g_ticks + DHT_SAMPLE_MS;
+            DHT11_Show();
+        }
 
         /* LED 换色已在 SysTick 中断内完成，这里只负责把变化打印到串口 */
         if (g_color_event)
